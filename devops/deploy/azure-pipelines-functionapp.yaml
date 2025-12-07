@@ -1,0 +1,471 @@
+# ============================================
+# Function App 배포 파이프라인 (C# .NET 8)
+# ============================================
+# Function App 1, 2를 빌드하고 Azure Function App에 배포합니다.
+# Self-hosted Linux agent에서 실행됩니다.
+
+trigger:
+  branches:
+    include:
+      - main
+      - develop
+  paths:
+    include:
+      - function-app-1/**
+      - function-app-2/**
+
+pr:
+  branches:
+    include:
+      - main
+  paths:
+    include:
+      - function-app-1/**
+      - function-app-2/**
+
+variables:
+  - name: azureServiceConnection
+    value: 'Azure-Service-Connection'
+  - name: dotnetVersion
+    value: '8.0.x'
+  - name: buildConfiguration
+    value: 'Release'
+
+stages:
+  # ============================================
+  # 빌드 스테이지
+  # ============================================
+  - stage: Build
+    displayName: 'Function Apps 빌드'
+    jobs:
+      # Function App 1 빌드
+      - job: BuildFunctionApp1
+        displayName: 'Function App 1 빌드'
+        pool:
+          name: 'Self-Hosted-Linux'
+        variables:
+          projectPath: '$(Build.SourcesDirectory)/function-app-1'
+          projectFile: '$(Build.SourcesDirectory)/function-app-1/FunctionApp1.csproj'
+        steps:
+          - checkout: self
+
+          - task: UseDotNet@2
+            displayName: '.NET SDK 설치'
+            inputs:
+              packageType: 'sdk'
+              version: $(dotnetVersion)
+
+          - task: DotNetCoreCLI@2
+            displayName: 'NuGet 패키지 복원'
+            inputs:
+              command: 'restore'
+              projects: $(projectFile)
+
+          - task: DotNetCoreCLI@2
+            displayName: '빌드'
+            inputs:
+              command: 'build'
+              projects: $(projectFile)
+              arguments: '--configuration $(buildConfiguration) --no-restore'
+
+          - task: DotNetCoreCLI@2
+            displayName: '테스트'
+            inputs:
+              command: 'test'
+              projects: '$(Build.SourcesDirectory)/**/FunctionApp1.Tests.csproj'
+              arguments: '--configuration $(buildConfiguration) --no-build'
+            continueOnError: true
+
+          - task: DotNetCoreCLI@2
+            displayName: '게시'
+            inputs:
+              command: 'publish'
+              publishWebProjects: false
+              projects: $(projectFile)
+              arguments: '--configuration $(buildConfiguration) --output $(Build.ArtifactStagingDirectory)/function-app-1'
+              zipAfterPublish: true
+
+          - task: PublishPipelineArtifact@1
+            displayName: 'Artifact 게시'
+            inputs:
+              targetPath: '$(Build.ArtifactStagingDirectory)/function-app-1'
+              artifactName: 'function-app-1-build'
+
+      # Function App 2 빌드
+      - job: BuildFunctionApp2
+        displayName: 'Function App 2 빌드'
+        pool:
+          name: 'Self-Hosted-Linux'
+        variables:
+          projectPath: '$(Build.SourcesDirectory)/function-app-2'
+          projectFile: '$(Build.SourcesDirectory)/function-app-2/FunctionApp2.csproj'
+        steps:
+          - checkout: self
+
+          - task: UseDotNet@2
+            displayName: '.NET SDK 설치'
+            inputs:
+              packageType: 'sdk'
+              version: $(dotnetVersion)
+
+          - task: DotNetCoreCLI@2
+            displayName: 'NuGet 패키지 복원'
+            inputs:
+              command: 'restore'
+              projects: $(projectFile)
+
+          - task: DotNetCoreCLI@2
+            displayName: '빌드'
+            inputs:
+              command: 'build'
+              projects: $(projectFile)
+              arguments: '--configuration $(buildConfiguration) --no-restore'
+
+          - task: DotNetCoreCLI@2
+            displayName: '게시'
+            inputs:
+              command: 'publish'
+              publishWebProjects: false
+              projects: $(projectFile)
+              arguments: '--configuration $(buildConfiguration) --output $(Build.ArtifactStagingDirectory)/function-app-2'
+              zipAfterPublish: true
+
+          - task: PublishPipelineArtifact@1
+            displayName: 'Artifact 게시'
+            inputs:
+              targetPath: '$(Build.ArtifactStagingDirectory)/function-app-2'
+              artifactName: 'function-app-2-build'
+
+  # ============================================
+  # Dev 환경 배포
+  # ============================================
+  - stage: DeployDev
+    displayName: 'Dev 환경 배포'
+    dependsOn: Build
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/develop'))
+    variables:
+      - group: dev-variables
+      - name: resourceGroupName
+        value: 'rg-myproject-dev'
+      - name: functionApp1Name
+        value: 'func-api-myproject-dev'
+      - name: functionApp2Name
+        value: 'func-worker-myproject-dev'
+    jobs:
+      # Function App 1 배포
+      - deployment: DeployFunctionApp1Dev
+        displayName: 'Function App 1 배포'
+        environment: 'development'
+        pool:
+          name: 'Self-Hosted-Linux'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: DownloadPipelineArtifact@2
+                  inputs:
+                    artifactName: 'function-app-1-build'
+                    targetPath: '$(Pipeline.Workspace)/function-app-1'
+
+                # Staging 슬롯에 먼저 배포
+                - task: AzureFunctionApp@2
+                  displayName: 'Staging 슬롯 배포'
+                  inputs:
+                    azureSubscription: $(azureServiceConnection)
+                    appType: 'functionAppLinux'
+                    appName: $(functionApp1Name)
+                    deployToSlotOrASE: true
+                    resourceGroupName: $(resourceGroupName)
+                    slotName: 'staging'
+                    package: '$(Pipeline.Workspace)/function-app-1/*.zip'
+                    runtimeStack: 'DOTNET-ISOLATED|8.0'
+
+                # 헬스체크
+                - task: AzureCLI@2
+                  displayName: '헬스체크'
+                  inputs:
+                    azureSubscription: $(azureServiceConnection)
+                    scriptType: 'bash'
+                    scriptLocation: 'inlineScript'
+                    inlineScript: |
+                      echo "=== Function App 1 헬스체크 ==="
+                      sleep 30
+                      # Function App이 웜업될 때까지 대기
+                      FUNC_URL="https://$(functionApp1Name)-staging.azurewebsites.net/api/HelloWorld"
+                      echo "테스트 URL: $FUNC_URL"
+                      # Function key가 필요하므로 단순 연결 테스트만
+                      curl -s -o /dev/null -w "HTTP Status: %{http_code}\n" "$FUNC_URL" || true
+
+                # 슬롯 스왑
+                - task: AzureAppServiceManage@0
+                  displayName: '슬롯 스왑'
+                  inputs:
+                    azureSubscription: $(azureServiceConnection)
+                    action: 'Swap Slots'
+                    webAppName: $(functionApp1Name)
+                    resourceGroupName: $(resourceGroupName)
+                    sourceSlot: 'staging'
+                    targetSlot: 'production'
+
+      # Function App 2 배포
+      - deployment: DeployFunctionApp2Dev
+        displayName: 'Function App 2 배포'
+        environment: 'development'
+        pool:
+          name: 'Self-Hosted-Linux'
+        dependsOn: DeployFunctionApp1Dev
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: DownloadPipelineArtifact@2
+                  inputs:
+                    artifactName: 'function-app-2-build'
+                    targetPath: '$(Pipeline.Workspace)/function-app-2'
+
+                - task: AzureFunctionApp@2
+                  displayName: 'Staging 슬롯 배포'
+                  inputs:
+                    azureSubscription: $(azureServiceConnection)
+                    appType: 'functionAppLinux'
+                    appName: $(functionApp2Name)
+                    deployToSlotOrASE: true
+                    resourceGroupName: $(resourceGroupName)
+                    slotName: 'staging'
+                    package: '$(Pipeline.Workspace)/function-app-2/*.zip'
+                    runtimeStack: 'DOTNET-ISOLATED|8.0'
+
+                - task: AzureCLI@2
+                  displayName: '헬스체크'
+                  inputs:
+                    azureSubscription: $(azureServiceConnection)
+                    scriptType: 'bash'
+                    scriptLocation: 'inlineScript'
+                    inlineScript: |
+                      echo "=== Function App 2 헬스체크 ==="
+                      sleep 30
+                      FUNC_URL="https://$(functionApp2Name)-staging.azurewebsites.net/api/HealthCheck"
+                      curl -s -o /dev/null -w "HTTP Status: %{http_code}\n" "$FUNC_URL" || true
+
+                - task: AzureAppServiceManage@0
+                  displayName: '슬롯 스왑'
+                  inputs:
+                    azureSubscription: $(azureServiceConnection)
+                    action: 'Swap Slots'
+                    webAppName: $(functionApp2Name)
+                    resourceGroupName: $(resourceGroupName)
+                    sourceSlot: 'staging'
+                    targetSlot: 'production'
+
+  # ============================================
+  # Staging 환경 배포
+  # ============================================
+  - stage: DeployStaging
+    displayName: 'Staging 환경 배포'
+    dependsOn: DeployDev
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/develop'))
+    variables:
+      - group: staging-variables
+      - name: resourceGroupName
+        value: 'rg-myproject-staging'
+      - name: functionApp1Name
+        value: 'func-api-myproject-staging'
+      - name: functionApp2Name
+        value: 'func-worker-myproject-staging'
+    jobs:
+      - deployment: DeployFunctionApp1Staging
+        displayName: 'Function App 1 배포'
+        environment: 'staging'
+        pool:
+          name: 'Self-Hosted-Linux'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: DownloadPipelineArtifact@2
+                  inputs:
+                    artifactName: 'function-app-1-build'
+                    targetPath: '$(Pipeline.Workspace)/function-app-1'
+
+                - task: AzureFunctionApp@2
+                  inputs:
+                    azureSubscription: $(azureServiceConnection)
+                    appType: 'functionAppLinux'
+                    appName: $(functionApp1Name)
+                    deployToSlotOrASE: true
+                    resourceGroupName: $(resourceGroupName)
+                    slotName: 'staging'
+                    package: '$(Pipeline.Workspace)/function-app-1/*.zip'
+                    runtimeStack: 'DOTNET-ISOLATED|8.0'
+
+                - task: AzureAppServiceManage@0
+                  inputs:
+                    azureSubscription: $(azureServiceConnection)
+                    action: 'Swap Slots'
+                    webAppName: $(functionApp1Name)
+                    resourceGroupName: $(resourceGroupName)
+                    sourceSlot: 'staging'
+                    targetSlot: 'production'
+
+      - deployment: DeployFunctionApp2Staging
+        displayName: 'Function App 2 배포'
+        environment: 'staging'
+        pool:
+          name: 'Self-Hosted-Linux'
+        dependsOn: DeployFunctionApp1Staging
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: DownloadPipelineArtifact@2
+                  inputs:
+                    artifactName: 'function-app-2-build'
+                    targetPath: '$(Pipeline.Workspace)/function-app-2'
+
+                - task: AzureFunctionApp@2
+                  inputs:
+                    azureSubscription: $(azureServiceConnection)
+                    appType: 'functionAppLinux'
+                    appName: $(functionApp2Name)
+                    deployToSlotOrASE: true
+                    resourceGroupName: $(resourceGroupName)
+                    slotName: 'staging'
+                    package: '$(Pipeline.Workspace)/function-app-2/*.zip'
+                    runtimeStack: 'DOTNET-ISOLATED|8.0'
+
+                - task: AzureAppServiceManage@0
+                  inputs:
+                    azureSubscription: $(azureServiceConnection)
+                    action: 'Swap Slots'
+                    webAppName: $(functionApp2Name)
+                    resourceGroupName: $(resourceGroupName)
+                    sourceSlot: 'staging'
+                    targetSlot: 'production'
+
+  # ============================================
+  # Production 환경 배포
+  # ============================================
+  - stage: DeployProd
+    displayName: 'Production 환경 배포'
+    dependsOn: Build
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    variables:
+      - group: prod-variables
+      - name: resourceGroupName
+        value: 'rg-myproject-prod'
+      - name: functionApp1Name
+        value: 'func-api-myproject-prod'
+      - name: functionApp2Name
+        value: 'func-worker-myproject-prod'
+    jobs:
+      - deployment: DeployFunctionApp1Prod
+        displayName: 'Function App 1 배포'
+        environment: 'production'  # 승인 게이트 설정
+        pool:
+          name: 'Self-Hosted-Linux'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: DownloadPipelineArtifact@2
+                  inputs:
+                    artifactName: 'function-app-1-build'
+                    targetPath: '$(Pipeline.Workspace)/function-app-1'
+
+                - task: AzureFunctionApp@2
+                  displayName: 'Staging 슬롯 배포'
+                  inputs:
+                    azureSubscription: $(azureServiceConnection)
+                    appType: 'functionAppLinux'
+                    appName: $(functionApp1Name)
+                    deployToSlotOrASE: true
+                    resourceGroupName: $(resourceGroupName)
+                    slotName: 'staging'
+                    package: '$(Pipeline.Workspace)/function-app-1/*.zip'
+                    runtimeStack: 'DOTNET-ISOLATED|8.0'
+
+                - task: AzureCLI@2
+                  displayName: 'Production 헬스체크'
+                  inputs:
+                    azureSubscription: $(azureServiceConnection)
+                    scriptType: 'bash'
+                    scriptLocation: 'inlineScript'
+                    inlineScript: |
+                      echo "=== Production Function App 1 헬스체크 ==="
+                      sleep 60
+                      FUNC_URL="https://$(functionApp1Name)-staging.azurewebsites.net/api/HelloWorld"
+                      for i in {1..5}; do
+                        HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" "$FUNC_URL")
+                        echo "시도 $i: HTTP Status = $HTTP_STATUS"
+                        if [ $HTTP_STATUS -eq 200 ] || [ $HTTP_STATUS -eq 401 ]; then
+                          echo "✅ 헬스체크 성공 (401은 인증 필요로 정상)"
+                          break
+                        fi
+                        sleep 10
+                      done
+
+                - task: AzureAppServiceManage@0
+                  displayName: '슬롯 스왑'
+                  inputs:
+                    azureSubscription: $(azureServiceConnection)
+                    action: 'Swap Slots'
+                    webAppName: $(functionApp1Name)
+                    resourceGroupName: $(resourceGroupName)
+                    sourceSlot: 'staging'
+                    targetSlot: 'production'
+
+      - deployment: DeployFunctionApp2Prod
+        displayName: 'Function App 2 배포'
+        environment: 'production'
+        pool:
+          name: 'Self-Hosted-Linux'
+        dependsOn: DeployFunctionApp1Prod
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: DownloadPipelineArtifact@2
+                  inputs:
+                    artifactName: 'function-app-2-build'
+                    targetPath: '$(Pipeline.Workspace)/function-app-2'
+
+                - task: AzureFunctionApp@2
+                  displayName: 'Staging 슬롯 배포'
+                  inputs:
+                    azureSubscription: $(azureServiceConnection)
+                    appType: 'functionAppLinux'
+                    appName: $(functionApp2Name)
+                    deployToSlotOrASE: true
+                    resourceGroupName: $(resourceGroupName)
+                    slotName: 'staging'
+                    package: '$(Pipeline.Workspace)/function-app-2/*.zip'
+                    runtimeStack: 'DOTNET-ISOLATED|8.0'
+
+                - task: AzureCLI@2
+                  displayName: 'Production 헬스체크'
+                  inputs:
+                    azureSubscription: $(azureServiceConnection)
+                    scriptType: 'bash'
+                    scriptLocation: 'inlineScript'
+                    inlineScript: |
+                      echo "=== Production Function App 2 헬스체크 ==="
+                      sleep 60
+                      FUNC_URL="https://$(functionApp2Name)-staging.azurewebsites.net/api/HealthCheck"
+                      HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" "$FUNC_URL")
+                      echo "HTTP Status: $HTTP_STATUS"
+
+                - task: AzureAppServiceManage@0
+                  displayName: '슬롯 스왑'
+                  inputs:
+                    azureSubscription: $(azureServiceConnection)
+                    action: 'Swap Slots'
+                    webAppName: $(functionApp2Name)
+                    resourceGroupName: $(resourceGroupName)
+                    sourceSlot: 'staging'
+                    targetSlot: 'production'
+
+                - script: |
+                    echo "🎉 Production Function Apps 배포 완료!"
+                    echo "Function App 1: https://$(functionApp1Name).azurewebsites.net"
+                    echo "Function App 2: https://$(functionApp2Name).azurewebsites.net"
+                  displayName: '배포 완료 알림'

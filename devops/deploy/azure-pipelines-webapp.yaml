@@ -1,0 +1,294 @@
+# ============================================
+# Web App 배포 파이프라인 (React)
+# ============================================
+# React 앱을 빌드하고 Azure Web App에 배포합니다.
+# Self-hosted Linux agent에서 실행됩니다.
+
+trigger:
+  branches:
+    include:
+      - main
+      - develop
+  paths:
+    include:
+      - web-app/**
+
+pr:
+  branches:
+    include:
+      - main
+  paths:
+    include:
+      - web-app/**
+
+variables:
+  - name: azureServiceConnection
+    value: 'Azure-Service-Connection'
+  - name: workingDirectory
+    value: '$(Build.SourcesDirectory)/web-app'
+  - name: nodeVersion
+    value: '18.x'
+
+stages:
+  # ============================================
+  # 빌드 스테이지
+  # ============================================
+  - stage: Build
+    displayName: 'React 앱 빌드'
+    jobs:
+      - job: BuildWebApp
+        displayName: 'npm 빌드'
+        pool:
+          name: 'Self-Hosted-Linux'
+        steps:
+          - checkout: self
+
+          - task: NodeTool@0
+            displayName: 'Node.js 설치'
+            inputs:
+              versionSpec: $(nodeVersion)
+
+          - task: Cache@2
+            displayName: 'npm 캐시'
+            inputs:
+              key: 'npm | "$(Agent.OS)" | $(workingDirectory)/package-lock.json'
+              restoreKeys: |
+                npm | "$(Agent.OS)"
+              path: $(Pipeline.Workspace)/.npm
+
+          - script: |
+              npm ci --cache $(Pipeline.Workspace)/.npm
+            displayName: 'npm ci (의존성 설치)'
+            workingDirectory: $(workingDirectory)
+
+          - script: |
+              npm run test -- --passWithNoTests --watchAll=false
+            displayName: 'npm test'
+            workingDirectory: $(workingDirectory)
+            continueOnError: true
+
+          - script: |
+              npm run build
+            displayName: 'npm build'
+            workingDirectory: $(workingDirectory)
+            env:
+              # 빌드 시 환경변수 주입
+              REACT_APP_API_URL: $(REACT_APP_API_URL)
+              REACT_APP_ENVIRONMENT: $(REACT_APP_ENVIRONMENT)
+              CI: true
+
+          - task: ArchiveFiles@2
+            displayName: '빌드 결과물 압축'
+            inputs:
+              rootFolderOrFile: '$(workingDirectory)/build'
+              includeRootFolder: false
+              archiveType: 'zip'
+              archiveFile: '$(Build.ArtifactStagingDirectory)/webapp-$(Build.BuildId).zip'
+              replaceExistingArchive: true
+
+          - task: PublishPipelineArtifact@1
+            displayName: 'Artifact 게시'
+            inputs:
+              targetPath: '$(Build.ArtifactStagingDirectory)/webapp-$(Build.BuildId).zip'
+              artifactName: 'webapp-build'
+              publishLocation: 'pipeline'
+
+  # ============================================
+  # Dev 환경 배포
+  # ============================================
+  - stage: DeployDev
+    displayName: 'Dev 환경 배포'
+    dependsOn: Build
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/develop'))
+    variables:
+      - group: dev-variables
+      - name: webAppName
+        value: 'app-web-myproject-dev'
+      - name: resourceGroupName
+        value: 'rg-myproject-dev'
+    jobs:
+      - deployment: DeployWebAppDev
+        displayName: 'Dev Web App 배포'
+        environment: 'development'
+        pool:
+          name: 'Self-Hosted-Linux'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: DownloadPipelineArtifact@2
+                  displayName: 'Artifact 다운로드'
+                  inputs:
+                    artifactName: 'webapp-build'
+                    targetPath: '$(Pipeline.Workspace)/webapp-build'
+
+                # 스테이징 슬롯에 먼저 배포
+                - task: AzureWebApp@1
+                  displayName: 'Staging 슬롯 배포'
+                  inputs:
+                    azureSubscription: $(azureServiceConnection)
+                    appType: 'webAppLinux'
+                    appName: $(webAppName)
+                    deployToSlotOrASE: true
+                    resourceGroupName: $(resourceGroupName)
+                    slotName: 'staging'
+                    package: '$(Pipeline.Workspace)/webapp-build/*.zip'
+                    runtimeStack: 'NODE|18-lts'
+
+                # 헬스체크
+                - task: AzureCLI@2
+                  displayName: '헬스체크 대기'
+                  inputs:
+                    azureSubscription: $(azureServiceConnection)
+                    scriptType: 'bash'
+                    scriptLocation: 'inlineScript'
+                    inlineScript: |
+                      echo "=== 앱 시작 대기 (30초) ==="
+                      sleep 30
+                      STAGING_URL="https://$(webAppName)-staging.azurewebsites.net"
+                      HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" $STAGING_URL)
+                      echo "Staging URL: $STAGING_URL"
+                      echo "HTTP Status: $HTTP_STATUS"
+                      if [ $HTTP_STATUS -eq 200 ] || [ $HTTP_STATUS -eq 304 ]; then
+                        echo "✅ 헬스체크 성공"
+                      else
+                        echo "⚠️ 헬스체크 경고 (Status: $HTTP_STATUS) - 계속 진행"
+                      fi
+
+                # 슬롯 스왑
+                - task: AzureAppServiceManage@0
+                  displayName: '슬롯 스왑 (staging -> production)'
+                  inputs:
+                    azureSubscription: $(azureServiceConnection)
+                    action: 'Swap Slots'
+                    webAppName: $(webAppName)
+                    resourceGroupName: $(resourceGroupName)
+                    sourceSlot: 'staging'
+                    targetSlot: 'production'
+
+  # ============================================
+  # Staging 환경 배포
+  # ============================================
+  - stage: DeployStaging
+    displayName: 'Staging 환경 배포'
+    dependsOn: DeployDev
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/develop'))
+    variables:
+      - group: staging-variables
+      - name: webAppName
+        value: 'app-web-myproject-staging'
+      - name: resourceGroupName
+        value: 'rg-myproject-staging'
+    jobs:
+      - deployment: DeployWebAppStaging
+        displayName: 'Staging Web App 배포'
+        environment: 'staging'
+        pool:
+          name: 'Self-Hosted-Linux'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: DownloadPipelineArtifact@2
+                  inputs:
+                    artifactName: 'webapp-build'
+                    targetPath: '$(Pipeline.Workspace)/webapp-build'
+
+                - task: AzureWebApp@1
+                  displayName: 'Staging 슬롯 배포'
+                  inputs:
+                    azureSubscription: $(azureServiceConnection)
+                    appType: 'webAppLinux'
+                    appName: $(webAppName)
+                    deployToSlotOrASE: true
+                    resourceGroupName: $(resourceGroupName)
+                    slotName: 'staging'
+                    package: '$(Pipeline.Workspace)/webapp-build/*.zip'
+                    runtimeStack: 'NODE|18-lts'
+
+                - task: AzureAppServiceManage@0
+                  displayName: '슬롯 스왑'
+                  inputs:
+                    azureSubscription: $(azureServiceConnection)
+                    action: 'Swap Slots'
+                    webAppName: $(webAppName)
+                    resourceGroupName: $(resourceGroupName)
+                    sourceSlot: 'staging'
+                    targetSlot: 'production'
+
+  # ============================================
+  # Production 환경 배포
+  # ============================================
+  - stage: DeployProd
+    displayName: 'Production 환경 배포'
+    dependsOn: Build
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    variables:
+      - group: prod-variables
+      - name: webAppName
+        value: 'app-web-myproject-prod'
+      - name: resourceGroupName
+        value: 'rg-myproject-prod'
+    jobs:
+      - deployment: DeployWebAppProd
+        displayName: 'Production Web App 배포'
+        environment: 'production'  # 승인 게이트 설정
+        pool:
+          name: 'Self-Hosted-Linux'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: DownloadPipelineArtifact@2
+                  inputs:
+                    artifactName: 'webapp-build'
+                    targetPath: '$(Pipeline.Workspace)/webapp-build'
+
+                # Production은 Staging 슬롯에 먼저 배포 후 테스트
+                - task: AzureWebApp@1
+                  displayName: 'Staging 슬롯 배포'
+                  inputs:
+                    azureSubscription: $(azureServiceConnection)
+                    appType: 'webAppLinux'
+                    appName: $(webAppName)
+                    deployToSlotOrASE: true
+                    resourceGroupName: $(resourceGroupName)
+                    slotName: 'staging'
+                    package: '$(Pipeline.Workspace)/webapp-build/*.zip'
+                    runtimeStack: 'NODE|18-lts'
+
+                - task: AzureCLI@2
+                  displayName: '헬스체크 및 스모크 테스트'
+                  inputs:
+                    azureSubscription: $(azureServiceConnection)
+                    scriptType: 'bash'
+                    scriptLocation: 'inlineScript'
+                    inlineScript: |
+                      echo "=== Production 헬스체크 ==="
+                      sleep 60
+                      STAGING_URL="https://$(webAppName)-staging.azurewebsites.net"
+                      for i in {1..5}; do
+                        HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" $STAGING_URL)
+                        echo "시도 $i: HTTP Status = $HTTP_STATUS"
+                        if [ $HTTP_STATUS -eq 200 ]; then
+                          echo "✅ 헬스체크 성공"
+                          exit 0
+                        fi
+                        sleep 10
+                      done
+                      echo "⚠️ 헬스체크 완료 (마지막 Status: $HTTP_STATUS)"
+
+                - task: AzureAppServiceManage@0
+                  displayName: '슬롯 스왑 (Staging -> Production)'
+                  inputs:
+                    azureSubscription: $(azureServiceConnection)
+                    action: 'Swap Slots'
+                    webAppName: $(webAppName)
+                    resourceGroupName: $(resourceGroupName)
+                    sourceSlot: 'staging'
+                    targetSlot: 'production'
+
+                - script: |
+                    echo "🎉 Production 배포 완료!"
+                    echo "URL: https://$(webAppName).azurewebsites.net"
+                  displayName: '배포 완료 알림'

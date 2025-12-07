@@ -1,0 +1,280 @@
+# ============================================
+# Azure 인프라 배포 파이프라인
+# ============================================
+# 이 파이프라인은 Bicep 템플릿을 사용하여 Azure 인프라를 배포합니다.
+# Self-hosted Linux agent에서 실행됩니다.
+
+trigger:
+  branches:
+    include:
+      - main
+      - develop
+  paths:
+    include:
+      - devops/infra/**
+
+# PR 트리거
+pr:
+  branches:
+    include:
+      - main
+  paths:
+    include:
+      - devops/infra/**
+
+# 파이프라인 변수
+variables:
+  - name: azureServiceConnection
+    value: 'Azure-Service-Connection'  # Azure DevOps에서 설정한 서비스 연결 이름
+  - name: resourceGroupName
+    value: 'rg-myproject'
+  - name: location
+    value: 'koreacentral'
+  - name: bicepTemplateFile
+    value: '$(Build.SourcesDirectory)/devops/infra/main.bicep'
+
+# 환경별 변수 그룹 (Azure DevOps Library에서 설정)
+# - dev-variables
+# - staging-variables
+# - prod-variables
+
+stages:
+  # ============================================
+  # 검증 스테이지
+  # ============================================
+  - stage: Validate
+    displayName: 'Bicep 템플릿 검증'
+    jobs:
+      - job: ValidateBicep
+        displayName: 'Bicep 구문 및 What-If 검증'
+        pool:
+          name: 'Self-Hosted-Linux'  # Self-hosted agent pool 이름
+        steps:
+          - checkout: self
+
+          - task: AzureCLI@2
+            displayName: 'Azure CLI 설치 확인'
+            inputs:
+              azureSubscription: $(azureServiceConnection)
+              scriptType: 'bash'
+              scriptLocation: 'inlineScript'
+              inlineScript: |
+                az version
+                az bicep version || az bicep install
+                az bicep version
+
+          - task: AzureCLI@2
+            displayName: 'Bicep 템플릿 검증 (Lint)'
+            inputs:
+              azureSubscription: $(azureServiceConnection)
+              scriptType: 'bash'
+              scriptLocation: 'inlineScript'
+              inlineScript: |
+                echo "=== Bicep 템플릿 검증 ==="
+                az bicep build --file $(bicepTemplateFile) --stdout > /dev/null
+                if [ $? -eq 0 ]; then
+                  echo "✅ Bicep 템플릿 구문이 유효합니다."
+                else
+                  echo "❌ Bicep 템플릿에 오류가 있습니다."
+                  exit 1
+                fi
+
+          - task: AzureCLI@2
+            displayName: 'What-If 분석 (Dev 환경)'
+            inputs:
+              azureSubscription: $(azureServiceConnection)
+              scriptType: 'bash'
+              scriptLocation: 'inlineScript'
+              inlineScript: |
+                echo "=== What-If 분석 시작 ==="
+                az deployment group what-if \
+                  --resource-group $(resourceGroupName)-dev \
+                  --template-file $(bicepTemplateFile) \
+                  --parameters $(Build.SourcesDirectory)/devops/infra/main.dev.bicepparam \
+                  --no-pretty-print
+
+  # ============================================
+  # Dev 환경 배포
+  # ============================================
+  - stage: DeployDev
+    displayName: 'Dev 환경 배포'
+    dependsOn: Validate
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/develop'))
+    variables:
+      - group: dev-variables  # Azure DevOps Library의 변수 그룹
+    jobs:
+      - deployment: DeployInfraDev
+        displayName: 'Dev 인프라 배포'
+        environment: 'development'
+        pool:
+          name: 'Self-Hosted-Linux'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+
+                - task: AzureCLI@2
+                  displayName: 'Resource Group 생성'
+                  inputs:
+                    azureSubscription: $(azureServiceConnection)
+                    scriptType: 'bash'
+                    scriptLocation: 'inlineScript'
+                    inlineScript: |
+                      az group create \
+                        --name $(resourceGroupName)-dev \
+                        --location $(location) \
+                        --tags Environment=dev ManagedBy=Pipeline
+
+                - task: AzureCLI@2
+                  displayName: 'Bicep 배포'
+                  inputs:
+                    azureSubscription: $(azureServiceConnection)
+                    scriptType: 'bash'
+                    scriptLocation: 'inlineScript'
+                    inlineScript: |
+                      az deployment group create \
+                        --name "infra-deploy-$(Build.BuildId)" \
+                        --resource-group $(resourceGroupName)-dev \
+                        --template-file $(bicepTemplateFile) \
+                        --parameters $(Build.SourcesDirectory)/devops/infra/main.dev.bicepparam \
+                        --parameters functionApp2ServiceBusConnection="$(SERVICEBUS_CONNECTION_STRING)" \
+                        --verbose
+
+                - task: AzureCLI@2
+                  displayName: '배포 결과 출력'
+                  inputs:
+                    azureSubscription: $(azureServiceConnection)
+                    scriptType: 'bash'
+                    scriptLocation: 'inlineScript'
+                    inlineScript: |
+                      echo "=== 배포된 리소스 URL ==="
+                      az deployment group show \
+                        --name "infra-deploy-$(Build.BuildId)" \
+                        --resource-group $(resourceGroupName)-dev \
+                        --query "properties.outputs" \
+                        --output table
+
+  # ============================================
+  # Staging 환경 배포
+  # ============================================
+  - stage: DeployStaging
+    displayName: 'Staging 환경 배포'
+    dependsOn: DeployDev
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/develop'))
+    variables:
+      - group: staging-variables
+    jobs:
+      - deployment: DeployInfraStaging
+        displayName: 'Staging 인프라 배포'
+        environment: 'staging'
+        pool:
+          name: 'Self-Hosted-Linux'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+
+                - task: AzureCLI@2
+                  displayName: 'Resource Group 생성'
+                  inputs:
+                    azureSubscription: $(azureServiceConnection)
+                    scriptType: 'bash'
+                    scriptLocation: 'inlineScript'
+                    inlineScript: |
+                      az group create \
+                        --name $(resourceGroupName)-staging \
+                        --location $(location) \
+                        --tags Environment=staging ManagedBy=Pipeline
+
+                - task: AzureCLI@2
+                  displayName: 'Bicep 배포'
+                  inputs:
+                    azureSubscription: $(azureServiceConnection)
+                    scriptType: 'bash'
+                    scriptLocation: 'inlineScript'
+                    inlineScript: |
+                      az deployment group create \
+                        --name "infra-deploy-$(Build.BuildId)" \
+                        --resource-group $(resourceGroupName)-staging \
+                        --template-file $(bicepTemplateFile) \
+                        --parameters $(Build.SourcesDirectory)/devops/infra/main.staging.bicepparam \
+                        --parameters functionApp2ServiceBusConnection="$(SERVICEBUS_CONNECTION_STRING)" \
+                        --verbose
+
+  # ============================================
+  # Production 환경 배포
+  # ============================================
+  - stage: DeployProd
+    displayName: 'Production 환경 배포'
+    dependsOn: Validate
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    variables:
+      - group: prod-variables
+    jobs:
+      - deployment: DeployInfraProd
+        displayName: 'Production 인프라 배포'
+        environment: 'production'  # 승인 게이트 설정 가능
+        pool:
+          name: 'Self-Hosted-Linux'
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+
+                - task: AzureCLI@2
+                  displayName: 'Resource Group 생성'
+                  inputs:
+                    azureSubscription: $(azureServiceConnection)
+                    scriptType: 'bash'
+                    scriptLocation: 'inlineScript'
+                    inlineScript: |
+                      az group create \
+                        --name $(resourceGroupName)-prod \
+                        --location $(location) \
+                        --tags Environment=prod ManagedBy=Pipeline
+
+                - task: AzureCLI@2
+                  displayName: 'What-If 분석 (Production)'
+                  inputs:
+                    azureSubscription: $(azureServiceConnection)
+                    scriptType: 'bash'
+                    scriptLocation: 'inlineScript'
+                    inlineScript: |
+                      echo "=== Production What-If 분석 ==="
+                      az deployment group what-if \
+                        --resource-group $(resourceGroupName)-prod \
+                        --template-file $(bicepTemplateFile) \
+                        --parameters $(Build.SourcesDirectory)/devops/infra/main.prod.bicepparam \
+                        --parameters functionApp2ServiceBusConnection="$(SERVICEBUS_CONNECTION_STRING)"
+
+                - task: AzureCLI@2
+                  displayName: 'Bicep 배포'
+                  inputs:
+                    azureSubscription: $(azureServiceConnection)
+                    scriptType: 'bash'
+                    scriptLocation: 'inlineScript'
+                    inlineScript: |
+                      az deployment group create \
+                        --name "infra-deploy-$(Build.BuildId)" \
+                        --resource-group $(resourceGroupName)-prod \
+                        --template-file $(bicepTemplateFile) \
+                        --parameters $(Build.SourcesDirectory)/devops/infra/main.prod.bicepparam \
+                        --parameters functionApp2ServiceBusConnection="$(SERVICEBUS_CONNECTION_STRING)" \
+                        --verbose
+
+                - task: AzureCLI@2
+                  displayName: '배포 결과 출력'
+                  inputs:
+                    azureSubscription: $(azureServiceConnection)
+                    scriptType: 'bash'
+                    scriptLocation: 'inlineScript'
+                    inlineScript: |
+                      echo "=== Production 배포 완료 ==="
+                      az deployment group show \
+                        --name "infra-deploy-$(Build.BuildId)" \
+                        --resource-group $(resourceGroupName)-prod \
+                        --query "properties.outputs" \
+                        --output table

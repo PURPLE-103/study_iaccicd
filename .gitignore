@@ -1,0 +1,57 @@
+# ============================================
+# Node.js / React
+# ============================================
+web-app/node_modules/
+web-app/build/
+web-app/.env
+web-app/.env.local
+web-app/.env.development.local
+web-app/.env.test.local
+web-app/.env.production.local
+web-app/npm-debug.log*
+web-app/yarn-debug.log*
+web-app/yarn-error.log*
+
+# ============================================
+# .NET / C#
+# ============================================
+function-app-1/bin/
+function-app-1/obj/
+function-app-1/.vs/
+function-app-1/*.user
+
+function-app-2/bin/
+function-app-2/obj/
+function-app-2/.vs/
+function-app-2/*.user
+
+# Azure Functions 로컬 설정 (민감한 정보 포함 가능)
+**/local.settings.json
+
+# ============================================
+# IDE
+# ============================================
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# ============================================
+# Azure / Bicep
+# ============================================
+# 컴파일된 ARM 템플릿
+*.json.backup
+
+# Azure CLI 캐시
+.azure/
+
+# ============================================
+# 기타
+# ============================================
+*.log
+*.tmp
+.env
+.env.*
+!.env.example
