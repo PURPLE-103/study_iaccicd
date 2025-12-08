@@ -8,6 +8,9 @@
 // - Web App (React 프론트엔드)
 // - Function App 1 (백엔드 API)
 // - Function App 2 (백그라운드 작업)
+//
+// [참고] React 환경변수는 빌드 타임에 주입되므로
+// Web App의 App Settings가 아닌 CI/CD 파이프라인에서 설정합니다.
 
 targetScope = 'resourceGroup'
 
@@ -35,12 +38,9 @@ param location string = resourceGroup().location
 param appServicePlanSku string = 'B1'
 
 // ============================================
-// Web App 환경변수
+// Web App 설정 (런타임 설정만 - React 환경변수는 빌드 시 주입)
 // ============================================
-@description('Web App - API URL')
-param webAppApiUrl string = ''
-
-@description('Web App - 추가 환경변수')
+@description('Web App - 추가 런타임 설정')
 param webAppAdditionalSettings object = {}
 
 // ============================================
@@ -124,8 +124,10 @@ module appInsights 'modules/applicationInsights.bicep' = {
 }
 
 // ============================================
-// Web App
+// Web App (React 프론트엔드)
 // ============================================
+// React 환경변수(REACT_APP_*)는 빌드 타임에 하드코딩되므로
+// 여기서는 런타임 설정만 관리합니다.
 module webApp 'modules/webApp.bicep' = {
   name: 'webAppDeployment'
   params: {
@@ -133,12 +135,6 @@ module webApp 'modules/webApp.bicep' = {
     location: location
     appServicePlanId: appServicePlan.outputs.appServicePlanId
     tags: commonTags
-
-    // 환경변수 설정
-    apiUrl: empty(webAppApiUrl) ? 'https://${functionApp1Name}.azurewebsites.net' : webAppApiUrl
-    environmentName: environment
-
-    // 추가 환경변수
     additionalAppSettings: webAppAdditionalSettings
   }
 }
@@ -157,7 +153,7 @@ module functionApp1 'modules/functionApp.bicep' = {
     appInsightsConnectionString: appInsights.outputs.connectionString
     tags: commonTags
 
-    // 환경변수 설정
+    // 환경 설정
     environmentName: environment == 'prod' ? 'Production' : (environment == 'staging' ? 'Staging' : 'Development')
 
     // 커스텀 환경변수
@@ -183,7 +179,7 @@ module functionApp2 'modules/functionApp.bicep' = {
     appInsightsConnectionString: appInsights.outputs.connectionString
     tags: commonTags
 
-    // 환경변수 설정
+    // 환경 설정
     environmentName: environment == 'prod' ? 'Production' : (environment == 'staging' ? 'Staging' : 'Development')
 
     // 커스텀 환경변수

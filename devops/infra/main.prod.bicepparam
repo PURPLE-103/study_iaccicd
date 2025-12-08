@@ -15,16 +15,9 @@ param location = 'koreacentral'
 param appServicePlanSku = 'P1v3'
 
 // ============================================
-// Web App 환경변수
+// Web App 런타임 설정
 // ============================================
-param webAppApiUrl = ''
-
-param webAppAdditionalSettings = {
-  REACT_APP_GA_TRACKING_ID: 'UA-YYYYYYYY-Y'
-  REACT_APP_FEATURE_FLAG_NEW_UI: 'true'
-  // 프로덕션 전용 설정
-  REACT_APP_SENTRY_DSN: 'https://xxx@sentry.io/yyy'
-}
+param webAppAdditionalSettings = {}
 
 // ============================================
 // Function App 1 환경변수

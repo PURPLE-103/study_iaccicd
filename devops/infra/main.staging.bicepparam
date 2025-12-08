@@ -14,14 +14,9 @@ param location = 'koreacentral'
 param appServicePlanSku = 'S1'
 
 // ============================================
-// Web App 환경변수
+// Web App 런타임 설정
 // ============================================
-param webAppApiUrl = ''
-
-param webAppAdditionalSettings = {
-  REACT_APP_GA_TRACKING_ID: 'UA-XXXXXXXX-X'
-  REACT_APP_FEATURE_FLAG_NEW_UI: 'true'
-}
+param webAppAdditionalSettings = {}
 
 // ============================================
 // Function App 1 환경변수

@@ -1,5 +1,10 @@
 // Web App 모듈
 // React 정적 웹앱을 호스팅하는 Azure Web App
+//
+// [참고] React 환경변수에 대해:
+// REACT_APP_* 환경변수는 빌드 타임에 코드에 하드코딩됩니다.
+// 따라서 Azure App Settings에 설정해도 런타임에 적용되지 않습니다.
+// React 환경변수는 CI/CD 파이프라인에서 빌드 시 주입해야 합니다.
 
 @description('Web App 이름')
 param webAppName string
@@ -14,28 +19,21 @@ param appServicePlanId string
 param tags object = {}
 
 // ============================================
-// 환경변수 설정 (중요!)
+// 런타임 환경변수 (서버 측에서 사용하는 설정)
 // ============================================
-@description('API URL (Function App 엔드포인트)')
-param apiUrl string = ''
-
-@description('환경 이름 (development, staging, production)')
-param environmentName string = 'development'
-
 @description('추가 앱 설정 (환경변수)')
 param additionalAppSettings object = {}
 
-// 기본 앱 설정 + 추가 설정 병합
+// 기본 앱 설정 (런타임에 필요한 설정만)
 var defaultAppSettings = {
-  // React 빌드 시 사용되는 환경변수
-  REACT_APP_API_URL: apiUrl
-  REACT_APP_ENVIRONMENT: environmentName
-
   // Node.js 런타임 설정
   WEBSITE_NODE_DEFAULT_VERSION: '~18'
 
-  // 정적 파일 서빙 설정
+  // 배포 설정
   SCM_DO_BUILD_DURING_DEPLOYMENT: 'false'
+
+  // 예: 서버 사이드에서 필요한 설정들 (SSR 사용 시)
+  // NODE_ENV: 'production'
 }
 
 // 앱 설정 배열로 변환
@@ -60,7 +58,7 @@ resource webApp 'Microsoft.Web/sites@2023-01-01' = {
       minTlsVersion: '1.2'
       appSettings: appSettingsArray
       // SPA 라우팅을 위한 설정
-      appCommandLine: 'pm2 serve /home/site/wwwroot/build --no-daemon --spa'
+      appCommandLine: 'pm2 serve /home/site/wwwroot --no-daemon --spa'
     }
   }
 }
